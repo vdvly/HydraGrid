@@ -1,6 +1,6 @@
 package hydragrid.master;
 
-import hydragrid.Log;
+import hydragrid.SyslogLogger;
 
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
@@ -34,18 +34,15 @@ final class ResultReceiver implements Runnable {
                 Socket socket = server.accept();
                 pool.submit(() -> handle(socket));
             } catch (IOException e) {
-                if (!server.isClosed()) Log.error("Result listener accept failed: " + e);
+                if (!server.isClosed()) SyslogLogger.error("Result listener accept failed: " + e);
             }
         }
     }
 
     private void handle(Socket socket) {
         try (socket; DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()))) {
-            int jobId = in.readInt();
-            int tileId = in.readInt();
-            int w = in.readInt();
-            int h = in.readInt();
-            int len = in.readInt();
+            int jobId = in.readInt(), tileId = in.readInt();
+            int w = in.readInt(), h = in.readInt(), len = in.readInt();
             if (w <= 0 || h <= 0 || len != w * h || len > MAX_TILE_PIXELS) {
                 throw new IOException("bad header: tile " + tileId + " " + w + "x" + h + " len=" + len);
             }
@@ -55,7 +52,7 @@ final class ResultReceiver implements Runnable {
             ByteBuffer.wrap(raw).asShortBuffer().get(iters);
             master.onResult(jobId, tileId, w, h, iters);
         } catch (IOException e) {
-            Log.error("Dropped a tile result from " + socket.getRemoteSocketAddress() + ": " + e.getMessage());
+            SyslogLogger.error("Dropped a tile result from " + socket.getRemoteSocketAddress() + ": " + e.getMessage());
         }
     }
 

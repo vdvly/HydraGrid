@@ -1,0 +1,9 @@
+# Prometheus scrapes cAdvisor, which exposes CPU, memory, network and disk I/O for every container.
+global:
+  scrape_interval: 5s       # short, so CPU spikes during a render show up quickly
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]

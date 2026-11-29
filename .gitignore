@@ -1,0 +1,6 @@
+# Build output and runtime data (regenerated on every run)
+out/
+output/
+central-logs/
+archive/
+alerts/alerts.log

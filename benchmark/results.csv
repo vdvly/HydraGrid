@@ -1,0 +1,7 @@
+mode,workers,seconds,speedup
+dynamic,1,50.45,1.00
+dynamic,2,29.95,1.68
+dynamic,3,17.22,2.93
+static,1,47.74,1.06
+static,2,44.70,1.13
+static,3,26.73,1.89

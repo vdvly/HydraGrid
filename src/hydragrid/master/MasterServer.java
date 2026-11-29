@@ -1,7 +1,7 @@
 package hydragrid.master;
 
 import hydragrid.Args;
-import hydragrid.Log;
+import hydragrid.SyslogLogger;
 import hydragrid.MasterService;
 import hydragrid.Task;
 
@@ -15,81 +15,93 @@ import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.UnicastRemoteObject;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
-/** The master: hands out tiles over RMI, receives results over TCP, writes PNGs. */
+/** The master: hands out tiles over RMI, receives results over TCP, detects dead workers, writes PNGs. */
 public final class MasterServer implements MasterService {
     private static final String BANNER = String.join("\n",
             "  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
             "     H Y D R A G R I D    ::    master node",
             "     Cut off a head, and the grid grows it back.",
             "  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+    private static final long HEARTBEAT_TIMEOUT_MS = 6_000;
 
-    private final Map<String, Long> lastSeen = new ConcurrentHashMap<>();  // workerId -> millis
+    private final Map<String, Long> lastSeen = new ConcurrentHashMap<>();  // live workers -> last contact (millis)
     private final Path outDir;
     private volatile Job job;   // the job currently being rendered (null between jobs)
     private Registry registry;
     private ResultReceiver receiver;
 
-    MasterServer(Path outDir) {
-        this.outDir = outDir;
-    }
-
-    // ---------------------------------------------------------------- RMI methods
+    MasterServer(Path outDir) { this.outDir = outDir; }
 
     @Override
-    public void registerWorker(String workerId, String host) {
+    public synchronized void registerWorker(String workerId, String host) {
         boolean known = lastSeen.put(workerId, System.currentTimeMillis()) != null;
-        Log.info((known ? "Worker re-registered: " : "New head joined the grid: ") + workerId + " @ " + host
-                + " (" + lastSeen.size() + " registered)");
+        SyslogLogger.info((known ? "Worker re-registered: " : "New head joined the grid: ") + workerId + " @ " + host
+                + " (" + lastSeen.size() + " live)");
     }
 
     @Override
-    public void heartbeat(String workerId) throws RemoteException {
-        requireKnown(workerId);
-        lastSeen.put(workerId, System.currentTimeMillis());
-    }
+    public void heartbeat(String workerId) throws RemoteException { touch(workerId); }
 
+    /** Synchronized with markDead() so a tile can never be handed to a worker that is being declared dead. */
     @Override
-    public Task requestTask(String workerId) throws RemoteException {
-        requireKnown(workerId);
-        lastSeen.put(workerId, System.currentTimeMillis());
+    public synchronized Task requestTask(String workerId) throws RemoteException {
+        touch(workerId);
         Job j = job;
         if (j == null) return null;
-        Task t = j.pending.poll();
-        if (t != null) {
-            j.assignedTo.put(t.tileId, workerId);
-            Log.info("Assigned " + t + " to " + workerId);
-        }
+        Task t = j.next(workerId);
+        if (t != null) SyslogLogger.info("Task assigned: " + t + " -> " + workerId);
         return t;
     }
 
-    private void requireKnown(String workerId) throws RemoteException {
-        if (!lastSeen.containsKey(workerId)) {
-            throw new RemoteException("Unknown worker '" + workerId + "': call registerWorker first");
+    /** Records contact from a live worker; a worker already declared dead must register again. */
+    private void touch(String workerId) throws RemoteException {
+        if (lastSeen.computeIfPresent(workerId, (k, v) -> System.currentTimeMillis()) == null) {
+            throw new RemoteException("Unknown or dead worker '" + workerId + "': it must register again");
         }
     }
 
-    // ---------------------------------------------------------------- results (called by ResultReceiver)
+    /** Runs every second: any worker silent for more than 6 s is declared dead. */
+    private void checkHeartbeats() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, Long> e : lastSeen.entrySet()) {
+            long silentMs = now - e.getValue();
+            if (silentMs > HEARTBEAT_TIMEOUT_MS) markDead(e.getKey(), silentMs);
+        }
+    }
+
+    private synchronized void markDead(String workerId, long silentMs) {
+        if (lastSeen.remove(workerId) == null) return;
+        SyslogLogger.warn(String.format("Heartbeat lost: %s silent for %.1f s", workerId, silentMs / 1000.0));
+        SyslogLogger.warn("Worker DEAD: " + workerId + " (a head was cut off, " + lastSeen.size() + " live)");
+        Job j = job;
+        if (j != null) j.reassignFrom(workerId);
+        if (lastSeen.isEmpty()) SyslogLogger.error("No live workers left; waiting for a head to grow back");
+    }
 
     void onResult(int jobId, int tileId, int w, int h, short[] iters) {
         Job j = job;
         if (j == null || j.id != jobId) {
-            Log.info("Ignored late result for old job " + jobId + " tile " + tileId);
+            SyslogLogger.info("Ignored late result for old job " + jobId + " tile " + tileId);
             return;
         }
         if (!j.accept(tileId, w, h, iters)) {
-            Log.info("Ignored duplicate/invalid result for job " + jobId + " tile " + tileId);
+            SyslogLogger.info("Ignored duplicate/invalid result for job " + jobId + " tile " + tileId);
             return;
         }
-        Log.info("Tile " + tileId + " done by " + j.assignedTo.get(tileId)
+        SyslogLogger.info("Task done: tile " + tileId + " by " + j.workerOf(tileId)
                 + " (" + j.doneCount() + "/" + j.tiles.length + ")");
     }
-
-    // ---------------------------------------------------------------- lifecycle
 
     void start() throws IOException {
         registry = LocateRegistry.createRegistry(RMI_REGISTRY_PORT);
@@ -97,7 +109,9 @@ public final class MasterServer implements MasterService {
         registry.rebind(NAME, stub);
         receiver = new ResultReceiver(RESULT_TCP_PORT, this);
         new Thread(receiver, "result-receiver").start();
-        Log.info("RMI registry on :" + RMI_REGISTRY_PORT + ", MasterService on :" + RMI_OBJECT_PORT
+        ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor();
+        monitor.scheduleAtFixedRate(this::checkHeartbeats, 1, 1, TimeUnit.SECONDS);
+        SyslogLogger.info("RMI registry on :" + RMI_REGISTRY_PORT + ", MasterService on :" + RMI_OBJECT_PORT
                 + ", tile results on TCP :" + RESULT_TCP_PORT);
     }
 
@@ -108,15 +122,19 @@ public final class MasterServer implements MasterService {
                 throw new IllegalStateException("Only " + lastSeen.size() + " of " + wanted
                         + " workers registered within 60 s");
             }
-            Log.info("Waiting for heads: " + lastSeen.size() + "/" + wanted + " registered");
+            SyslogLogger.info("Waiting for heads: " + lastSeen.size() + "/" + wanted + " registered");
             Thread.sleep(1000);
         }
     }
 
-    void runJob(String name, Properties cfg) throws Exception {
-        Job j = new Job(1, name, cfg);
-        Log.info("Job " + j.id + " started: " + name + " " + j.image.getWidth() + "x" + j.image.getHeight()
-                + ", " + j.tiles.length + " tiles, maxIter " + cfg.getProperty("maxIter"));
+    void runJob(int jobId, JobConfig.Spec spec) throws Exception {
+        List<String> live = new ArrayList<>(lastSeen.keySet());
+        live.sort(null);
+        Job j = new Job(jobId, spec.name(), spec.settings(), live);
+        Properties s = spec.settings();
+        SyslogLogger.info(String.format("Job %d started: %s (%s) %dx%d, %d tiles, maxIter %s, %s mode, palette %s",
+                j.id, j.name, s.getProperty("fractal"), j.image.getWidth(), j.image.getHeight(), j.tiles.length,
+                s.getProperty("maxIter"), j.mode, s.getProperty("palette")));
         job = j;   // from now on requestTask() hands out this job's tiles
 
         // Save a partial PNG about every second so progress can be watched in a browser.
@@ -126,11 +144,12 @@ public final class MasterServer implements MasterService {
         }
 
         double seconds = (System.nanoTime() - j.startNanos) / 1e9;
-        Path out = outDir.resolve(name + ".png");
+        job = null;
+        Path out = outDir.resolve(j.name + ".png");
         savePng(j.image, out);
         savePng(j.image, partial);
-        Log.info(String.format("Job %d finished: %s in %.2f s -> %s", j.id, name, seconds, out));
-        job = null;
+        SyslogLogger.info(String.format("Job %d finished: %s in %.2f s -> %s", j.id, j.name, seconds, out));
+        SyslogLogger.info("Tiles per head: " + j.tilesPerWorker());
     }
 
     void shutdown() throws Exception {
@@ -150,36 +169,35 @@ public final class MasterServer implements MasterService {
         Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
     }
 
-    // ---------------------------------------------------------------- main
-
     public static void main(String[] args) throws Exception {
         System.out.println(BANNER);
-        Log.setSource("master");
+        SyslogLogger.setSource("master");
 
-        Properties defaults = new Properties();
-        defaults.setProperty("width", "1600");
-        defaults.setProperty("height", "1200");
-        defaults.setProperty("tileSize", "100");
-        defaults.setProperty("maxIter", "1000");
-        defaults.setProperty("fractal", "mandelbrot");
-        defaults.setProperty("palette", "fire");
-        defaults.setProperty("centerX", "-0.75");
-        defaults.setProperty("centerY", "0");
-        defaults.setProperty("zoom", "1");
-        defaults.setProperty("workers", "1");      // wait for this many workers before starting
-        defaults.setProperty("out", "output");
-        Properties cfg = Args.parse(args, defaults);
+        // Job keys (width, fractal, ...) plus master-only keys.
+        Set<String> known = new HashSet<>(JobConfig.DEFAULTS.stringPropertyNames());
+        known.addAll(Set.of("preset", "presets", "workers", "out"));
+        Properties cli = Args.parse(args, known);
+        String presetList = (String) cli.remove("preset");
+        Path presetFile = Path.of((String) cli.getOrDefault("presets", "presets.properties"));
+        int workers = Integer.parseInt((String) cli.getOrDefault("workers", "1"));   // wait for this many
+        Path outDir = Path.of((String) cli.getOrDefault("out", "output"));
+        cli.keySet().removeAll(Set.of("presets", "workers", "out"));
+        List<JobConfig.Spec> jobs = JobConfig.jobs(presetList == null ? "" : presetList, presetFile, cli);
 
         if (System.getProperty("java.rmi.server.hostname") == null) {
-            Log.info("WARNING: -Djava.rmi.server.hostname is not set; remote workers may get an unreachable address");
+            SyslogLogger.warn("-Djava.rmi.server.hostname is not set; remote workers may get an unreachable address");
         }
 
-        MasterServer master = new MasterServer(Path.of(cfg.getProperty("out")));
-        master.start();
-        master.waitForWorkers(Integer.parseInt(cfg.getProperty("workers")));
-        master.runJob(cfg.getProperty("fractal"), cfg);
-        master.shutdown();
-        Log.info("Master shutting down. Heads will notice and exit.");
+        MasterServer master = new MasterServer(outDir);
+        try {
+            master.start();
+            master.waitForWorkers(workers);
+            for (int i = 0; i < jobs.size(); i++) master.runJob(i + 1, jobs.get(i));
+            SyslogLogger.info("All " + jobs.size() + " job(s) done. Master shutting down; heads will wait for the next master.");
+            master.shutdown();
+        } catch (Exception e) {
+            SyslogLogger.die("Master failed", e);
+        }
         System.exit(0);   // RMI keeps non-daemon threads alive; exit explicitly
     }
 }

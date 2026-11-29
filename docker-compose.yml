@@ -1,0 +1,124 @@
+# HydraGrid cluster: master + 3 workers ("heads") + central rsyslog.
+#   docker compose up --build
+# Choose what the master renders with HYDRA_ARGS (a shell variable, not a file), e.g. in PowerShell:
+#   $env:HYDRA_ARGS="--preset seahorse-valley,tricorn"; docker compose up -d master
+name: hydragrid
+
+x-worker: &worker
+  build:
+    context: .
+    dockerfile: docker/java/Dockerfile
+  image: hydragrid-java
+  environment:
+    HYDRA_SYSLOG: rsyslog:514
+  depends_on: [rsyslog]
+
+services:
+  rsyslog:
+    build: docker/rsyslog
+    container_name: hydra-rsyslog
+    hostname: hydra-rsyslog
+    volumes:
+      - ./central-logs:/var/log/central
+
+  master:
+    <<: *worker
+    container_name: hydra-master
+    hostname: hydra-master
+    # RMI stubs carry this hostname, so workers in other containers can reach the master.
+    command: >-
+      -Djava.rmi.server.hostname=hydra-master hydragrid.master.MasterServer --workers 3
+      ${HYDRA_ARGS:---preset mandelbrot-full,julia-classic,burning-ship-detail}
+    volumes:
+      - ./output:/app/output
+
+  worker1:
+    <<: *worker
+    container_name: hydra-worker1
+    hostname: hydra-worker1
+    command: hydragrid.worker.Worker --id worker1 --master hydra-master
+
+  worker2:
+    <<: *worker
+    container_name: hydra-worker2
+    hostname: hydra-worker2
+    command: hydragrid.worker.Worker --id worker2 --master hydra-master
+
+  worker3:
+    <<: *worker
+    container_name: hydra-worker3
+    hostname: hydra-worker3
+    command: hydragrid.worker.Worker --id worker3 --master hydra-master
+
+  # ---------------------------------------------------------------- monitoring
+
+  # Metrics agent: reads per-container CPU / memory / network / disk I/O from the Docker host.
+  cadvisor:
+    image: ghcr.io/google/cadvisor:0.57.0
+    container_name: hydra-cadvisor
+    hostname: hydra-cadvisor
+    command: ["--docker_only=true", "--housekeeping_interval=5s"]
+    privileged: true
+    devices: ["/dev/kmsg"]
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: hydra-prometheus
+    hostname: hydra-prometheus
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+    depends_on: [cadvisor]
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: hydra-grafana
+    hostname: hydra-grafana
+    environment:
+      # Dashboards are viewable without logging in; nothing phones home.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/hydragrid.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+
+  # ---------------------------------------------------------------- alerting + log cleanup
+
+  # Runs alerts/alert.sh every 15 s, and scripts/cleanup_logs.sh from cron.
+  alerts:
+    build: docker/alerts
+    container_name: hydra-alerts
+    hostname: hydra-alerts
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090
+      SYSLOG_HOST: rsyslog
+      CPU_THRESHOLD: "90"
+    volumes:
+      - ./alerts:/alerts
+      - ./scripts:/scripts:ro
+      - ./central-logs:/central-logs
+      - ./archive:/archive
+    depends_on: [prometheus, rsyslog]
+
+  # ---------------------------------------------------------------- tools (not started by "up")
+
+  # Draws benchmark/speedup.png from benchmark/results.csv. Run by scripts/benchmark.sh.
+  plot:
+    build: docker/plot
+    profiles: ["tools"]
+    volumes:
+      - ./benchmark:/benchmark
+      - ./scripts/plot_speedup.gp:/plot_speedup.gp:ro
+    command: ["gnuplot", "-c", "/plot_speedup.gp", "/benchmark/results.csv", "/benchmark/speedup.png"]

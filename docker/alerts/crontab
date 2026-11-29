@@ -1,0 +1,4 @@
+# Busybox crond does not pass the container environment to jobs, so the paths are spelled out.
+# Demo schedule: every 10 minutes (a real server would use e.g. "0 3 * * *", once a night).
+# Output goes to the container's stdout (docker logs hydra-alerts); the script also logs to rsyslog.
+*/10 * * * * LOG_DIR=/central-logs ARCHIVE_DIR=/archive SYSLOG_HOST=rsyslog bash /scripts/cleanup_logs.sh 1 > /proc/1/fd/1 2>&1

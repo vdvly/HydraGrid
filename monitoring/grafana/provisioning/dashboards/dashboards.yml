@@ -1,0 +1,9 @@
+# Loads every dashboard JSON file in this folder at Grafana startup.
+apiVersion: 1
+providers:
+  - name: hydragrid
+    folder: ""
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/provisioning/dashboards

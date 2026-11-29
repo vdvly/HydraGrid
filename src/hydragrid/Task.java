@@ -15,22 +15,17 @@ public final class Task implements Serializable {
     public final double centerX, centerY, zoom;
     public final int maxIter;
     public final String fractal;
+    public final double juliaRe, juliaIm;   // only used by "julia"
+    public final int degree;                // only used by "multibrot"
 
     public Task(int jobId, int tileId, int x, int y, int w, int h, int imgW, int imgH,
-                double centerX, double centerY, double zoom, int maxIter, String fractal) {
-        this.jobId = jobId;
-        this.tileId = tileId;
-        this.x = x;
-        this.y = y;
-        this.w = w;
-        this.h = h;
-        this.imgW = imgW;
-        this.imgH = imgH;
-        this.centerX = centerX;
-        this.centerY = centerY;
-        this.zoom = zoom;
-        this.maxIter = maxIter;
-        this.fractal = fractal;
+                double centerX, double centerY, double zoom, int maxIter, String fractal,
+                double juliaRe, double juliaIm, int degree) {
+        this.jobId = jobId; this.tileId = tileId;
+        this.x = x; this.y = y; this.w = w; this.h = h; this.imgW = imgW; this.imgH = imgH;
+        this.centerX = centerX; this.centerY = centerY; this.zoom = zoom;
+        this.maxIter = maxIter; this.fractal = fractal;
+        this.juliaRe = juliaRe; this.juliaIm = juliaIm; this.degree = degree;
     }
 
     /** Size of one pixel in the complex plane. At zoom 1 the shorter image side spans 3 units. */
