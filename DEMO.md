@@ -9,14 +9,14 @@ Commands are for **PowerShell** in the project folder. Bash equivalents are in *
    ```powershell
    docker compose up -d --build
    ```
-   Expect: 9 containers up and `hydra-master` *Exited (0)* after a few seconds (`docker compose ps -a`).
+   Expect: 10 containers up and `hydra-master` *Exited (0)* after a few seconds (`docker compose ps -a`).
 3. Reset the demo files:
    ```powershell
    Remove-Item output\*.png, archive\* -ErrorAction SilentlyContinue; New-Item alerts\alerts.log -ItemType File -Force | Out-Null
    ```
 4. Open these windows:
    - **Browser tab 1:** http://localhost:3000 (the *HydraGrid: Cluster Overview* dashboard; set the time range to *Last 5 minutes*).
-   - **Browser tab 2:** `output/partial.png` (drag the file into the tab; you will refresh it during the render).
+   - **Browser window 2, side by side with Grafana:** http://localhost:8080 (the live viewer: it reloads `output/partial.png` every second, nothing to refresh by hand).
    - **Terminal A** (alerts, stays visible):
      ```powershell
      Get-Content alerts\alerts.log -Wait
@@ -31,7 +31,7 @@ Commands are for **PowerShell** in the project folder. Bash equivalents are in *
 |---|---|---|
 | **0:00** | Show the architecture diagram in `README.md`. | "HydraGrid: a master and three workers, which I call heads. They register over Java RMI and send tile results over TCP sockets. Around it: rsyslog, Prometheus and Grafana, alerts and a cleanup job." |
 | **0:20** | Terminal B: start a 3-fractal run (see command 1 below). | "One master, three jobs back to back on the same running workers." |
-| **0:30** | Grafana. | *Master* turns **RENDERING**; **Head 1 / Head 2 / Head 3** jump to ~100% CPU, above the red 90% line. Refresh browser tab 2 to show `partial.png` assembling. |
+| **0:30** | Grafana. | *Master* turns **RENDERING**; **Head 1 / Head 2 / Head 3** jump to ~100% CPU, above the red 90% line. In the viewer next to it, the image assembles tile by tile. |
 | **0:50** | Terminal A. | `[WARNING] HIGH_CPU hydra-workerN: CPU at 100%` lines appear: the threshold alert. |
 | **1:00** | Terminal B: `docker stop hydra-worker2` | "I cut off a head." |
 | **1:10** | Grafana. | *Heads alive* drops to **2** (orange); the **Head 2** graph goes dark. |

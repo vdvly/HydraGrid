@@ -159,14 +159,17 @@ public final class MasterServer implements MasterService {
         UnicastRemoteObject.unexportObject(registry, true);
     }
 
-    /** Writes to a temp file first, then renames, so a reader never sees a half-written PNG. */
+    /**
+     * Writes x.tmp.png first, then renames it over x.png in one atomic step, so a reader
+     * (e.g. the live viewer) only ever sees the old or the new complete PNG, never a half-written one.
+     */
     private static void savePng(BufferedImage img, Path target) throws IOException {
         Files.createDirectories(target.getParent());
-        Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+        Path tmp = target.resolveSibling(target.getFileName().toString().replaceFirst("\\.png$", ".tmp.png"));
         if (!ImageIO.write(img, "png", tmp.toFile())) {
             throw new IOException("No PNG writer available");
         }
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+        Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     public static void main(String[] args) throws Exception {

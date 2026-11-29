@@ -28,7 +28,8 @@ flowchart LR
   end
   W1 & W2 & W3 -- "RMI: registerWorker, heartbeat every 2 s, requestTask" --> M
   W1 & W2 & W3 -- "TCP: tile results (raw iteration counts)" --> M
-  M -- "PNG (+ partial.png every ~1 s)" --> OUT[("./output")]
+  M -- "PNG (+ partial.png during the render)" --> OUT[("./output")]
+  OUT --> V["hydra-viewer :8080<br/>live viewer"]
 
   M & W1 & W2 & W3 -- "syslog UDP 514" --> R["hydra-rsyslog"]
   R --> CL[("./central-logs/&lt;host&gt;.log")]
@@ -51,6 +52,7 @@ flowchart LR
 | `hydra-cadvisor` | Metrics agent: CPU, memory, network and disk I/O of every container. |
 | `hydra-prometheus` | Scrapes cAdvisor every 5 s. UI at http://localhost:9090 |
 | `hydra-grafana` | Auto-provisioned dashboard **HydraGrid: Cluster Overview** at http://localhost:3000 (no login needed). |
+| `hydra-viewer` | nginx serving a live viewer at http://localhost:8080. It checks `output/partial.png` every second, swaps in each new version once fully loaded, and shows when the master last wrote it. |
 | `hydra-alerts` | Runs `alerts/alert.sh` every 15 s, and `scripts/cleanup_logs.sh` from cron. |
 
 ### How a render works
@@ -59,7 +61,7 @@ flowchart LR
 3. **Load balancing (pull model):** a worker calls `requestTask`, computes the tile, uploads it, then asks for the next one. Fast workers simply ask more often. The `--mode static` flag instead pre-splits the tiles into one contiguous band per worker; it exists only so the benchmark can compare the two.
 4. **Results (TCP):** one connection per tile. The header is 5 big-endian ints `jobId, tileId, width, height, length`, followed by `length` 16-bit iteration counts. Workers send **raw iteration counts, not colors**. The master applies the palette, so the same data could be recolored without recomputing.
 5. **Failure detection:** a separate worker thread calls `heartbeat` every 2 s, even while a tile is being computed. Every second the master checks the heartbeats. A worker silent for more than 6 s is declared **DEAD**, and its unfinished tiles (in progress, or its static band) go back into the shared queue. A result that arrives late or twice, or that belongs to an older job, is ignored, so every tile is painted exactly once.
-6. **Output:** the master saves `output/partial.png` about every second during the render (refresh it in a browser to watch the image assemble), then `output/<job>.png`.
+6. **Output:** during the render the master saves `output/partial.png` about once a second (every 2–3 s for very large images, where PNG encoding itself takes ~2 s), then `output/<job>.png` at the end. Each file is written as `x.tmp.png` and then atomically renamed, so a reader such as the live viewer never sees a half-written PNG.
 
 Docker + RMI: RMI stubs carry the master's address, so the master runs with
 `-Djava.rmi.server.hostname=hydra-master`. It exports its remote object on a **fixed port (1100)**,
@@ -82,6 +84,7 @@ The master renders three presets (`mandelbrot-full`, `julia-classic`, `burning-s
 `./output/` and exits. Everything else keeps running.
 
 - Dashboard: http://localhost:3000 (opens directly on *HydraGrid: Cluster Overview*)
+- Live render: http://localhost:8080 (the image assembling tile by tile)
 - Logs: `./central-logs/hydra-master.log`, `hydra-worker1.log`, …
 - Alerts: `./alerts/alerts.log`
 
@@ -98,6 +101,21 @@ $env:HYDRA_ARGS="--preset seahorse-valley,tricorn,multibrot3"; docker compose up
 ```
 
 Follow the master with `docker logs -f hydra-master`.
+
+### Watch a render live
+The default renders finish in a few seconds. For one you can actually watch (about 2 minutes),
+open http://localhost:8080 and start a large run:
+
+```bash
+HYDRA_ARGS="--preset mandelbrot-full,julia-classic,burning-ship-detail --width 6000 --height 6000 --maxIter 8000" docker compose up -d --force-recreate master
+```
+```powershell
+$env:HYDRA_ARGS="--preset mandelbrot-full,julia-classic,burning-ship-detail --width 6000 --height 6000 --maxIter 8000"; docker compose up -d --force-recreate master
+```
+
+Each image fills in from top to bottom, and the next one starts from black. The *updated* time
+is when the master last wrote `partial.png`, so it stops moving once the run is over.
+Open Grafana (http://localhost:3000) next to it to see the heads' CPU at the same time.
 
 ### Presets (`presets.properties`)
 | Preset | Fractal | Palette |
@@ -240,6 +258,7 @@ presets.properties        Named render presets
 docker-compose.yml        The whole cluster (hydra-* containers)
 docker/                   Dockerfiles: java (master+workers), rsyslog, alerts, plot
 monitoring/               Prometheus config, Grafana provisioning (datasource + dashboard)
+viewer/                   Live viewer: index.html + nginx.conf (served by hydra-viewer)
 alerts/alert.sh           Alert loop        scripts/   cleanup_logs.sh, benchmark.sh, plot_speedup.gp
 output/  central-logs/  archive/  benchmark/   Generated at runtime
 ```
@@ -248,13 +267,16 @@ output/  central-logs/  archive/  benchmark/   Generated at runtime
 - **`Only 2 of 3 workers registered within 60 s`**: the master waits for `--workers` heads (3 in compose), then exits with code 1. Start the missing worker, or lower `--workers` in `HYDRA_ARGS`.
 - **Grafana shows no containers**: Docker 29 stores images through containerd by default, which older cAdvisor versions cannot read (`failed to identify the read-write layer ID` in `docker logs hydra-cadvisor`). This project uses cAdvisor **0.57.0**, which can.
 - **Git Bash rewrites container paths** in `docker exec … /central-logs`: prefix the command with `MSYS_NO_PATHCONV=1`, or use PowerShell.
-- **Times are in UTC** inside containers and in `central-logs/`.
+- **Times are in UTC** inside containers and in `central-logs/`. The viewer's *updated* time is in your browser's local time.
+- **A port is already in use** (3000, 8080 or 9090): change the left number of that `ports:` entry in `docker-compose.yml`, e.g. `"8081:80"` for the viewer.
+- **The viewer says "waiting for output/partial.png"**: no render has run yet since `output/` was emptied. Start one (see *Watch a render live*).
 - **Local run on Windows**: allow Java through the firewall if asked (ports 1099, 1100, 5000).
 
 ## Possible extras
 Ideas kept out of this version on purpose:
 - Newton fractal (z³ − 1), which needs a root index next to the iteration count.
-- A small web page that shows `partial.png` refreshing live, and a job submission form.
+- A job submission form next to the live viewer.
+- Viewer: ask nginx for `partial.png` only when it changed (`If-Modified-Since`), instead of downloading it every second.
 - A notification channel (Telegram, e-mail) in `send_alert()`, plus "RESOLVED" messages when a worker comes back.
 - A metrics endpoint on the master (tiles/s, queue length, reassignments) scraped by Prometheus.
 - Alertmanager instead of the bash loop; per-day log files with logrotate.
