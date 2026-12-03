@@ -2,26 +2,30 @@ package hydragrid.worker;
 
 import hydragrid.Args;
 import hydragrid.MasterService;
+import hydragrid.Net;
 import hydragrid.SyslogLogger;
 import hydragrid.Task;
 import hydragrid.fractal.Fractal;
 import hydragrid.fractal.Fractals;
+import hydragrid.node.NodeIdentity;
+import hydragrid.node.StatusServer;
 
 import java.io.BufferedOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.rmi.NotBoundException;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
-import java.rmi.server.RMISocketFactory;
 import java.security.Security;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A worker ("head"): registers with the master over RMI, then loops
@@ -32,11 +36,14 @@ import java.util.Set;
  */
 public final class Worker {
     private static final long HEARTBEAT_INTERVAL_MS = 2_000;
-    private static final int CONNECT_TIMEOUT_MS = 3_000;
 
     private final String id;
     private final String masterHost;
     private volatile MasterService master;   // null while disconnected
+    private volatile Task current;           // tile being computed, for /status
+    private final AtomicLong tilesComputed = new AtomicLong();
+    private final AtomicLong computeNanos = new AtomicLong();
+    private final long startMillis = System.currentTimeMillis();
 
     private Worker(String id, String masterHost) {
         this.id = id;
@@ -51,6 +58,7 @@ public final class Worker {
                 work(master);
             } catch (IOException e) {   // RMI or TCP failure: master gone, or it declared us dead
                 master = null;
+                current = null;
                 SyslogLogger.warn("Lost contact with master (" + SyslogLogger.rootCause(e) + "); waiting for it");
             }
         }
@@ -62,10 +70,15 @@ public final class Worker {
         while (true) {
             Task t = m.requestTask(id);
             if (t == null) { Thread.sleep(500); continue; }   // no work right now (e.g. between jobs)
+            current = t;
             long start = System.nanoTime();
             short[] iters = compute(t);
+            long nanos = System.nanoTime() - start;
             sendResult(t, iters);
-            SyslogLogger.info(String.format("Finished %s in %d ms", t, (System.nanoTime() - start) / 1_000_000));
+            current = null;
+            tilesComputed.incrementAndGet();
+            computeNanos.addAndGet(nanos);
+            SyslogLogger.info(String.format("Finished %s in %d ms", t, nanos / 1_000_000));
         }
     }
 
@@ -88,7 +101,7 @@ public final class Worker {
     }
 
     /** Raw iteration counts, row-major. The master applies the colors. */
-    static short[] compute(Task t) {
+    public static short[] compute(Task t) {
         Fractal f = Fractals.byName(t.fractal, t.juliaRe, t.juliaIm, t.degree);
         short[] out = new short[t.w * t.h];
         for (int j = 0; j < t.h; j++) {
@@ -104,22 +117,12 @@ public final class Worker {
     private void sendResult(Task t, short[] iters) throws IOException {
         ByteBuffer payload = ByteBuffer.allocate(iters.length * 2);
         payload.asShortBuffer().put(iters);
-        try (Socket s = connect(masterHost, MasterService.RESULT_TCP_PORT);
+        try (Socket s = Net.connect(masterHost, MasterService.RESULT_TCP_PORT);
              DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()))) {
             for (int v : new int[]{t.jobId, t.tileId, t.w, t.h, iters.length}) out.writeInt(v);
             out.write(payload.array());
             out.flush();
         }
-    }
-
-    /**
-     * TCP connect with a timeout. Without one, connecting to an IP that vanished (e.g. a recreated
-     * master container) blocks for ~2 minutes of SYN retries. Also used for all RMI connections.
-     */
-    private static Socket connect(String host, int port) throws IOException {
-        Socket s = new Socket();
-        s.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
-        return s;
     }
 
     /** Waits until the master's registry answers (it may start later, or be restarted). */
@@ -138,21 +141,49 @@ public final class Worker {
         }
     }
 
+    private Map<String, Object> status() {
+        Task t = current;
+        Map<String, Object> s = new LinkedHashMap<>();
+        s.put("node", id);
+        s.put("role", "WORKER");
+        s.put("master", masterHost);
+        s.put("connected", master != null);
+        s.put("currentTile", t == null ? null : t.toString());
+        s.put("tilesComputed", tilesComputed.get());
+        s.put("uptimeSeconds", (System.currentTimeMillis() - startMillis) / 1000);
+        return s;
+    }
+
+    private String metrics() {
+        return "# HELP hydragrid_node_info Node identity and role.\n# TYPE hydragrid_node_info gauge\n"
+                + "hydragrid_node_info{node=\"" + id + "\",role=\"worker\"} 1\n"
+                + "# HELP hydragrid_worker_connected 1 while the worker is registered with a master.\n"
+                + "# TYPE hydragrid_worker_connected gauge\n"
+                + "hydragrid_worker_connected " + (master != null ? 1 : 0) + "\n"
+                + "# HELP hydragrid_worker_tiles_computed_total Tiles computed and uploaded.\n"
+                + "# TYPE hydragrid_worker_tiles_computed_total counter\n"
+                + "hydragrid_worker_tiles_computed_total " + tilesComputed.get() + "\n"
+                + "# HELP hydragrid_worker_compute_seconds_total Time spent computing tiles.\n"
+                + "# TYPE hydragrid_worker_compute_seconds_total counter\n"
+                + "hydragrid_worker_compute_seconds_total " + computeNanos.get() / 1e9 + "\n";
+    }
+
     public static void main(String[] args) throws Exception {
-        Properties cfg = Args.parse(args, Set.of("id", "master"));
-        String id = cfg.getProperty("id", "");
-        if (id.isEmpty()) throw new IllegalArgumentException("--id is required, e.g. --id worker1");
+        Properties cfg = Args.parse(args, Set.of("id", "master", "httpPort", "data"));
+        if (!cfg.containsKey("id")) throw new IllegalArgumentException("--id is required, e.g. --id worker1");
+        String id = NodeIdentity.validate(cfg.getProperty("id"));
         SyslogLogger.setSource(id);
         // A recreated master container gets a new IP: don't let the JVM cache DNS answers for long.
         Security.setProperty("networkaddress.cache.ttl", "5");
         Security.setProperty("networkaddress.cache.negative.ttl", "0");
-        RMISocketFactory.setSocketFactory(new RMISocketFactory() {   // RMI client sockets get the timeout too
-            public Socket createSocket(String host, int port) throws IOException { return connect(host, port); }
-            public ServerSocket createServerSocket(int port) throws IOException { return new ServerSocket(port); }
-        });
+        Net.installRmiTimeouts(Net.RMI_RESPONSE_TIMEOUT_MS);   // before the first RMI call
         try {
-            new Worker(id, cfg.getProperty("master", "localhost")).runForever();
-        } catch (RuntimeException e) {
+            if (cfg.containsKey("data")) NodeIdentity.bind(Path.of(cfg.getProperty("data")), id);
+            Worker w = new Worker(id, cfg.getProperty("master", "localhost"));
+            int httpPort = StatusServer.parsePort(cfg.getProperty("httpPort", "8081"));
+            if (httpPort >= 0) new StatusServer(httpPort, w::status, w::metrics);
+            w.runForever();
+        } catch (RuntimeException | IOException e) {
             SyslogLogger.die("Worker failed", e);
         }
     }

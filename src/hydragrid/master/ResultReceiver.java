@@ -17,15 +17,21 @@ import java.util.concurrent.Executors;
  */
 final class ResultReceiver implements Runnable {
     private static final int MAX_TILE_PIXELS = 4096 * 4096;  // sanity limit for a corrupt header
+    /** An upload that stalls this long is dropped, so a vanished worker cannot hold a thread forever. */
+    static final int READ_TIMEOUT_MS = 30_000;
 
     private final ServerSocket server;
     private final MasterServer master;
+    private final int readTimeoutMs;
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
 
-    ResultReceiver(int port, MasterServer master) throws IOException {
+    ResultReceiver(int port, MasterServer master, int readTimeoutMs) throws IOException {
         this.server = new ServerSocket(port);
         this.master = master;
+        this.readTimeoutMs = readTimeoutMs;
     }
+
+    int port() { return server.getLocalPort(); }
 
     @Override
     public void run() {
@@ -40,6 +46,11 @@ final class ResultReceiver implements Runnable {
     }
 
     private void handle(Socket socket) {
+        try {
+            socket.setSoTimeout(readTimeoutMs);
+        } catch (IOException e) {
+            SyslogLogger.error("Could not set a read timeout on " + socket + ": " + e);
+        }
         try (socket; DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()))) {
             int jobId = in.readInt(), tileId = in.readInt();
             int w = in.readInt(), h = in.readInt(), len = in.readInt();
@@ -52,7 +63,8 @@ final class ResultReceiver implements Runnable {
             ByteBuffer.wrap(raw).asShortBuffer().get(iters);
             master.onResult(jobId, tileId, w, h, iters);
         } catch (IOException e) {
-            SyslogLogger.error("Dropped a tile result from " + socket.getRemoteSocketAddress() + ": " + e.getMessage());
+            master.onResultDropped();
+            SyslogLogger.error("Dropped a tile result from " + socket.getRemoteSocketAddress() + ": " + e);
         }
     }
 

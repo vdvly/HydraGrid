@@ -13,9 +13,9 @@ import java.util.TreeSet;
  * Builds the settings of each job. Precedence: built-in defaults < preset < command line.
  * Presets live in presets.properties as "<preset>.<key>=<value>".
  */
-final class JobConfig {
+public final class JobConfig {
     /** Keys that describe one render (allowed in presets and on the command line). */
-    static final Properties DEFAULTS = new Properties();
+    public static final Properties DEFAULTS = new Properties();
     static {
         DEFAULTS.setProperty("width", "1600");
         DEFAULTS.setProperty("height", "1200");
@@ -34,10 +34,10 @@ final class JobConfig {
     private JobConfig() {}
 
     /** One job: an output name plus its full settings. */
-    record Spec(String name, Properties settings) {}
+    public record Spec(String name, Properties settings) {}
 
     /** The jobs to run, in order. */
-    static List<Spec> jobs(String presetList, Path presetFile, Properties cli) throws IOException {
+    public static List<Spec> jobs(String presetList, Path presetFile, Properties cli) throws IOException {
         List<Spec> jobs = new ArrayList<>();
         if (presetList.isEmpty()) {   // no preset: a single job from defaults + command line
             Properties p = merged(new Properties(), cli);

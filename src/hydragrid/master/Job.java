@@ -95,19 +95,25 @@ final class Job {
         return t;
     }
 
-    /** A worker died: put its unfinished tiles (in progress or not yet started) back in the shared queue. */
-    void reassignFrom(String workerId) {
+    /**
+     * A worker died or restarted: put its unfinished tiles (in progress or not yet started) back in
+     * the shared queue. Returns the number of in-progress tiles requeued.
+     */
+    int reassignFrom(String workerId) {
         BlockingQueue<Task> own = ownQueues.remove(workerId);
         if (own != null && !own.isEmpty()) {
             SyslogLogger.warn("Reassigning " + own.size() + " not-yet-started static tiles of " + workerId);
             own.drainTo(pending);
         }
+        int requeued = 0;
         for (Task t : tiles) {
             if (!accepted.contains(t.tileId) && assignedTo.remove(t.tileId, workerId)) {
                 pending.add(t);
-                SyslogLogger.warn("Task reassigned: " + t + " (was on dead " + workerId + ")");
+                requeued++;
+                SyslogLogger.warn("Task reassigned: " + t + " (was on " + workerId + ", which died or restarted)");
             }
         }
+        return requeued;
     }
 
     /**

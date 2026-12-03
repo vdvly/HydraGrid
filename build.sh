@@ -6,5 +6,5 @@ cd "$(dirname "$0")"
 rm -rf out
 mkdir -p out
 # --release 17 keeps the bytecode compatible with the Java 17 runtime used in Docker.
-javac --release 17 -Xlint:all -d out $(find src -name '*.java')
+javac --release 17 -Xlint:all -Werror -d out $(find src -name '*.java')
 echo "Build OK: $(find out -name '*.class' | wc -l) classes in out/"

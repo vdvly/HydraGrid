@@ -1,4 +1,4 @@
-# Prometheus scrapes cAdvisor, which exposes CPU, memory, network and disk I/O for every container.
+# Prometheus scrapes cAdvisor (CPU, memory, network, disk I/O per container) and the HydraGrid nodes.
 global:
   scrape_interval: 5s       # short, so CPU spikes during a render show up quickly
   evaluation_interval: 5s
@@ -7,3 +7,9 @@ scrape_configs:
   - job_name: cadvisor
     static_configs:
       - targets: ["cadvisor:8080"]
+
+  # HydraGrid nodes: /metrics on the status port 8081 (tiles, results, workers, reassignments).
+  # The master container exits after its jobs, so its target is "down" between runs; that is expected.
+  - job_name: hydragrid
+    static_configs:
+      - targets: ["hydra-master:8081", "hydra-worker1:8081", "hydra-worker2:8081", "hydra-worker3:8081"]

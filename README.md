@@ -60,7 +60,7 @@ flowchart LR
 2. **Tiles:** the master splits the image into tiles (default 100×100). A tile is described by a `Task` that holds everything needed to compute it (job id, rectangle, image size, center/zoom, maxIter, fractal name and parameters). So the same workers can serve any number of jobs without restarting.
 3. **Load balancing (pull model):** a worker calls `requestTask`, computes the tile, uploads it, then asks for the next one. Fast workers simply ask more often. The `--mode static` flag instead pre-splits the tiles into one contiguous band per worker; it exists only so the benchmark can compare the two.
 4. **Results (TCP):** one connection per tile. The header is 5 big-endian ints `jobId, tileId, width, height, length`, followed by `length` 16-bit iteration counts. Workers send **raw iteration counts, not colors**. The master applies the palette, so the same data could be recolored without recomputing.
-5. **Failure detection:** a separate worker thread calls `heartbeat` every 2 s, even while a tile is being computed. Every second the master checks the heartbeats. A worker silent for more than 6 s is declared **DEAD**, and its unfinished tiles (in progress, or its static band) go back into the shared queue. A result that arrives late or twice, or that belongs to an older job, is ignored, so every tile is painted exactly once.
+5. **Failure detection:** a separate worker thread calls `heartbeat` every 2 s, even while a tile is being computed. Every second the master checks the heartbeats. A worker silent for more than 6 s is declared **DEAD**, and its unfinished tiles (in progress, or its static band) go back into the shared queue. A worker that restarts faster than that (e.g. `docker restart`) registers again under the same id; its previous process's tiles are lost, so they go back into the queue the same way. A result that arrives late or twice, or that belongs to an older job, is ignored, so every tile is painted exactly once.
 6. **Output:** during the render the master saves `output/partial.png` about once a second (every 2–3 s for very large images, where PNG encoding itself takes ~2 s), then `output/<job>.png` at the end. Each file is written as `x.tmp.png` and then atomically renamed, so a reader such as the live viewer never sees a half-written PNG.
 
 Docker + RMI: RMI stubs carry the master's address, so the master runs with
@@ -146,6 +146,8 @@ Precedence: built-in defaults < preset < command line. So `--preset X --width 60
 | `--mode` | dynamic | `dynamic` (pull) or `static` (pre-split, for benchmarking) |
 | `--workers` | 1 (3 in compose) | Wait for this many workers before starting (max 60 s, then exit code 1) |
 | `--presets`, `--out` | presets.properties, output | Preset file and output folder |
+| `--httpPort` | 8081 | Port of the read-only `/status` and `/metrics` endpoint (master and workers); `0` = any free port, `off` = none |
+| `--data` | none | Data folder holding `node.id`; a folder that belongs to another node id is refused (master and workers) |
 
 ### Run without Docker
 ```bash
@@ -154,6 +156,7 @@ Precedence: built-in defaults < preset < command line. So `--preset X --width 60
 This compiles with `build.sh` (plain `javac --release 17`), then starts the master and 3 worker
 JVMs on localhost. Each worker prints its PID at startup, so you can kill one
 (`kill <pid>`, or `Stop-Process -Id <pid> -Force` in PowerShell) to watch the reassignment.
+Status endpoints: master http://localhost:8081/status, workers on 8082, 8083 and 8084.
 
 ---
 
@@ -171,6 +174,15 @@ dashboard JSON. No clicking is needed. The top row shows *Heads alive*, whether 
 *RENDERING*, total CPU of the heads, and Docker disk usage. Then come one panel per worker,
 **Head 1 / Head 2 / Head 3** (CPU, with the 90% alert threshold drawn in red), and CPU, memory,
 network and disk I/O per container.
+
+**Node status and metrics.** The master and every worker serve a small read-only HTTP endpoint on
+port 8081 inside the Docker network ([`StatusServer`](src/hydragrid/node/StatusServer.java), JDK
+built-in HTTP server): `/status` (JSON: role, job progress, live workers, counters) and `/metrics`
+(Prometheus text). Prometheus scrapes them as job `hydragrid`: tiles assigned, results accepted /
+ignored / dropped, tiles reassigned, workers declared dead, tiles computed per worker. The master's
+target shows *down* between runs because its container exits after its jobs. Try it:
+`docker exec hydra-worker1 curl -s localhost:8081/status`, or query `hydragrid_worker_tiles_computed_total`
+at http://localhost:9090.
 
 **Alerts.** [`alerts/alert.sh`](alerts/alert.sh) queries the Prometheus HTTP API every 15 s and raises:
 - `HIGH_CPU` (warning) when a worker's CPU is above `CPU_THRESHOLD` (default 90, where 100% means one full core);
@@ -225,6 +237,39 @@ the same work; their ~5% difference shows the run-to-run noise.
 
 ---
 
+## Tests
+
+```bash
+./test.sh              # build, then every test class (about 1 minute)
+./test.sh Golden Job   # only the classes whose name contains one of these words
+```
+Plain JDK only: a small runner in [`test/hydragrid/test/`](test/hydragrid/test/) replaces JUnit.
+Each test class runs in its own JVM, and a hanging test fails after its timeout.
+
+| Test class | What it proves |
+|---|---|
+| `GoldenTest` | The 5 fractals, 4 palettes and 8 presets still produce exactly the v1 output (checksums recorded from commit `ad992cb`) |
+| `JobTest` | Dynamic and static scheduling, reassignment of a dead worker's tiles, duplicate / malformed results rejected, invalid settings refused; the assembled image equals the reference |
+| `MasterServerTest` | A worker that restarts within the heartbeat timeout gets its lost tile requeued |
+| `DistributedRenderTest` | Real master + 3 worker JVMs over RMI and TCP: all 8 presets (dynamic) and 2 presets (static) are **pixel-identical** to a single-process render |
+| `FailureRecoveryTest` | Real processes: a killed worker is declared dead and the image is still identical; a worker restarted after ~1 s does not hang the job |
+| `NetTest` | An RMI call with no reply fails after the response timeout; a connect to a dead address fails within 3 s |
+| `ResultReceiverTest` | Stalled tile uploads are dropped after the read timeout and cannot block other uploads |
+| `NodeIdentityTest`, `StatusServerTest` | Node id file and its checks; `/status` and `/metrics` answers and errors |
+
+The integration tests use localhost ports 1099, 1100 and 5000, so stop `run-local.sh` first.
+The Docker cluster does not publish those ports, so it can keep running.
+
+**Check any image against the reference** (single-process render, no tiles, no network):
+```bash
+java -cp out hydragrid.tools.VerifyImage --png output/julia-classic.png --preset julia-classic
+# options of the render must match, e.g. --width 6000 --height 6000 --maxIter 8000
+```
+Expect `IDENTICAL: … matches the single-process reference`; otherwise it prints how many pixels
+differ and exits with code 1.
+
+---
+
 ## Course requirements → where they are
 
 ### Systèmes Répartis
@@ -234,7 +279,7 @@ the same work; their ~5% difference shows the run-to-run noise.
 | Large data over **TCP sockets** | `Worker.sendResult()` → [`ResultReceiver`](src/hydragrid/master/ResultReceiver.java) (DataOutput/DataInputStream, header + raw shorts) |
 | **Load balancing** algorithm | Dynamic pull: `MasterServer.requestTask()` → `Job.next()`. Static bands for comparison: `--mode static` in the [`Job`](src/hydragrid/master/Job.java) constructor. Measured by `scripts/benchmark.sh` |
 | **Failure detection by heartbeat** | `Worker.startHeartbeats()` (every 2 s), `MasterServer.checkHeartbeats()` (DEAD after 6 s) |
-| **Reassignment** of a dead worker's tiles | `Job.reassignFrom()`; late or duplicate results ignored in `Job.accept()` / `MasterServer.onResult()` |
+| **Reassignment** of a dead worker's tiles | `Job.reassignFrom()` (from `MasterServer.markDead()`, and from `registerWorker()` when a worker restarts quickly); late or duplicate results ignored in `Job.accept()` / `MasterServer.onResult()` |
 | Several jobs on the same running cluster | `--preset a,b,c`, [`JobConfig`](src/hydragrid/master/JobConfig.java), job id checked on every result |
 
 ### Administration Système Linux
@@ -249,11 +294,15 @@ the same work; their ~5% difference shows the run-to-run noise.
 
 ## Project layout
 ```
-src/hydragrid/            Task (tile descriptor), MasterService (RMI interface), SyslogLogger, Args
+src/hydragrid/            Task (tile descriptor), MasterService (RMI interface), SyslogLogger, Args, Net (timeouts)
   master/                 MasterServer, Job, JobConfig, ResultReceiver, Palette
   worker/                 Worker
   fractal/                Fractal, Fractals, Mandelbrot, Julia, BurningShip, Tricorn, Multibrot
-build.sh, run-local.sh    Plain javac build; local run without Docker
+  node/                   StatusServer (/status, /metrics), Json, NodeIdentity
+  tools/                  VerifyImage (compare a PNG with the single-process reference)
+test/                     Tests (plain JDK runner in test/hydragrid/test/)
+build.sh, test.sh         Plain javac build (warnings are errors); build + run all tests
+run-local.sh              Local run without Docker
 presets.properties        Named render presets
 docker-compose.yml        The whole cluster (hydra-* containers)
 docker/                   Dockerfiles: java (master+workers), rsyslog, alerts, plot
@@ -261,6 +310,7 @@ monitoring/               Prometheus config, Grafana provisioning (datasource + 
 viewer/                   Live viewer: index.html + nginx.conf (served by hydra-viewer)
 alerts/alert.sh           Alert loop        scripts/   cleanup_logs.sh, benchmark.sh, plot_speedup.gp
 output/  central-logs/  archive/  benchmark/   Generated at runtime
+docs/                     HydraGrid 2.0 plan (HYDRAGRID2_PHASE0.md)
 ```
 
 ## Troubleshooting
@@ -271,6 +321,7 @@ output/  central-logs/  archive/  benchmark/   Generated at runtime
 - **A port is already in use** (3000, 8080 or 9090): change the left number of that `ports:` entry in `docker-compose.yml`, e.g. `"8081:80"` for the viewer.
 - **The viewer says "waiting for output/partial.png"**: no render has run yet since `output/` was emptied. Start one (see *Watch a render live*).
 - **Local run on Windows**: allow Java through the firewall if asked (ports 1099, 1100, 5000).
+- **`test.sh` fails with `Port already in use` / `BindException`**: a local master (`run-local.sh`) or an earlier test run is still holding port 1099, 1100 or 5000. Stop it and rerun.
 
 ## Possible extras
 Ideas kept out of this version on purpose:
@@ -278,7 +329,7 @@ Ideas kept out of this version on purpose:
 - A job submission form next to the live viewer.
 - Viewer: ask nginx for `partial.png` only when it changed (`If-Modified-Since`), instead of downloading it every second.
 - A notification channel (Telegram, e-mail) in `send_alert()`, plus "RESOLVED" messages when a worker comes back.
-- A metrics endpoint on the master (tiles/s, queue length, reassignments) scraped by Prometheus.
 - Alertmanager instead of the bash loop; per-day log files with logrotate.
 - Saving the raw iteration arrays so an image can be recolored offline with another palette.
-- Work stealing or adaptive tile sizes; several masters for high availability.
+- Work stealing or adaptive tile sizes.
+- Several masters with leader election: planned as HydraGrid 2.0, see [`docs/HYDRAGRID2_PHASE0.md`](docs/HYDRAGRID2_PHASE0.md).

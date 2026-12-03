@@ -1,5 +1,6 @@
 # Build output and runtime data (regenerated on every run)
 out/
+out-test/
 output/
 central-logs/
 archive/

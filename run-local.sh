@@ -6,12 +6,13 @@ cd "$(dirname "$0")"
 
 ./build.sh
 
-java -Djava.rmi.server.hostname=localhost -cp out hydragrid.master.MasterServer --workers 3 "$@" &
+# Each JVM needs its own status port on localhost: master 8081, workers 8082-8084.
+java -Djava.rmi.server.hostname=localhost -cp out hydragrid.master.MasterServer --workers 3 --httpPort 8081 "$@" &
 MASTER_PID=$!
 
 WORKER_PIDS=()
 for i in 1 2 3; do
-  java -cp out hydragrid.worker.Worker --id "worker$i" --master localhost &
+  java -cp out hydragrid.worker.Worker --id "worker$i" --master localhost --httpPort $((8081 + i)) &
   WORKER_PIDS+=($!)
 done
 
